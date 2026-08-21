@@ -7,12 +7,20 @@ import os
 import json
 import pandas as pd
 import matplotlib.pyplot as plt
-from typing import Optional, Dict, Any, Type
+from typing import List, Optional, Type
 from pydantic import BaseModel, Field
 import logging
 
 from config.settings import settings
 from .base import BaseTool
+from .data_session import (
+    AnalysisSession,
+    ChartRecord,
+    DataScope,
+    data_session_store,
+    path_segment,
+)
+from .execution_scope import require_execution_context
 from .results import (
     ToolError,
     ToolPreconditionError,
@@ -29,11 +37,14 @@ plt.rcParams['axes.unicode_minus'] = False
 
 
 class DataAnalyzerInput(BaseModel):
-    """数据分析工具输入参数模式"""
+    """数据分析工具输入参数模式
+
+    这里不接收 session_id、tenant_id 等身份字段：数据作用域由服务端上下文决定，
+    交给模型填写等于允许它访问其他会话的数据。
+    """
     action: str = Field(description="操作类型: read_data, clean_data, analyze, visualize, generate_report")
     file_path: Optional[str] = Field(None, description="数据文件路径（Excel/CSV）")
     sheet_name: Optional[str] = Field(None, description="Excel工作表名称")
-    session_id: Optional[str] = Field(None, description="会话ID，用于隔离多用户数据")
     auto_generate_doc: Optional[bool] = Field(False, description="是否自动生成Word报告")
 
 
@@ -59,70 +70,51 @@ class DataAnalyzerTool(BaseTool):
     - visualize: 生成可视化图表
     - generate_report: 生成完整的 Word 分析报告（自动整合分析和可视化结果）
     注意：需要先执行 read_data 才能进行后续操作。
-    会话级别的数据隔离：不同 session_id 的数据互不影响。
+    数据按会话隔离，会话由系统自动确定，不需要也不能在参数中指定。
     """
     args_schema: Type[BaseModel] = DataAnalyzerInput
 
-    _data_registry: Dict[str, pd.DataFrame] = {}
-    _current_file_registry: Dict[str, str] = {}
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self._session_id = None
-
-    @property
-    def _data(self) -> Optional[pd.DataFrame]:
-        return self._data_registry.get(self._session_id or "default")
-
-    @_data.setter
-    def _data(self, value: pd.DataFrame):
-        key = self._session_id or "default"
-        if value is None:
-            self._data_registry.pop(key, None)
-        else:
-            self._data_registry[key] = value
-
-    @property
-    def _current_file(self) -> Optional[str]:
-        return self._current_file_registry.get(self._session_id or "default")
-
-    @_current_file.setter
-    def _current_file(self, value: str):
-        key = self._session_id or "default"
-        if value is None:
-            self._current_file_registry.pop(key, None)
-        else:
-            self._current_file_registry[key] = value
-
     def _execute(self, action: str, file_path: Optional[str] = None,
-                 sheet_name: Optional[str] = None, session_id: Optional[str] = None,
+                 sheet_name: Optional[str] = None,
                  auto_generate_doc: bool = False, **kwargs) -> str:
         """
         执行数据分析操作
+
+        作用域来自服务端绑定的上下文，入参中的身份字段一律忽略。
         """
-        self._session_id = session_id or "default"
+        if kwargs:
+            logger.warning("忽略 data_analyzer 不支持的入参: %s", sorted(kwargs))
 
-        if action == "read_data":
-            return self._read_data(file_path, sheet_name)
-        elif action == "clean_data":
-            return self._clean_data()
-        elif action == "analyze":
-            return self._analyze()
-        elif action == "visualize":
-            return self._visualize()
-        elif action == "generate_report":
-            return self._generate_full_report(auto_generate_doc)
-        else:
-            raise ToolUnknownActionError(
-                f"未知操作: {action}，支持的操作: read_data, clean_data, analyze, visualize, generate_report"
-            )
+        scope = self._resolve_scope()
+        # 整个操作都在作用域锁内完成，避免同一会话的并发请求写坏同一份 DataFrame
+        with data_session_store.scoped(scope) as session:
+            if action == "read_data":
+                return self._read_data(session, file_path, sheet_name)
+            elif action == "clean_data":
+                return self._clean_data(session)
+            elif action == "analyze":
+                return self._analyze(session)
+            elif action == "visualize":
+                return self._visualize(session)
+            elif action == "generate_report":
+                return self._generate_full_report(session, auto_generate_doc)
+            else:
+                raise ToolUnknownActionError(
+                    f"未知操作: {action}，支持的操作: read_data, clean_data, analyze, visualize, generate_report"
+                )
 
-    def _get_analysis_summary(self) -> str:
+    @staticmethod
+    def _resolve_scope() -> DataScope:
+        """从可信上下文派生作用域，LLM 与 Planner 都无法伪造租户和会话"""
+        context = require_execution_context()
+        return DataScope(tenant_id=context.tenant_id, session_id=context.session_id)
+
+    def _get_analysis_summary(self, session: AnalysisSession) -> str:
         """获取分析结果的摘要，用于填充报告"""
-        if self._data is None:
+        if session.frame is None:
             return "无数据"
 
-        df = self._data
+        df = session.frame
         summary_parts = []
 
         summary_parts.append(f"数据规模: {len(df)} 行, {len(df.columns)} 列")
@@ -140,18 +132,18 @@ class DataAnalyzerTool(BaseTool):
 
         return "\n".join(summary_parts)
 
-    def _generate_full_report(self, auto_generate_doc: bool = False) -> str:
+    def _generate_full_report(self, session: AnalysisSession, auto_generate_doc: bool = False) -> str:
         """生成完整分析报告"""
-        if self._data is None:
+        if session.frame is None:
             raise ToolPreconditionError("请先使用 read_data 读取数据文件")
 
         try:
             results = []
             results.append("=" * 50)
-            results.append("数据分柝报告")
+            results.append("数据分析报告")
             results.append("=" * 50)
 
-            df = self._data
+            df = session.frame
             results.append(f"\n【数据概览】")
             results.append(f"总行数: {len(df)}")
             results.append(f"总列数: {len(df.columns)}")
@@ -187,7 +179,7 @@ class DataAnalyzerTool(BaseTool):
                     doc.add_heading('数据分析报告', level=0)
 
                     doc.add_paragraph(f'生成时间: {datetime.now().strftime("%Y年%m月%d日 %H:%M")}')
-                    doc.add_paragraph(f'数据文件: {self._current_file or "未知"}')
+                    doc.add_paragraph(f'数据文件: {session.source_file or "未知"}')
                     doc.add_paragraph(f'数据规模: {len(df)} 行 x {len(df.columns)} 列')
 
                     doc.add_heading('一、数据概览', level=1)
@@ -211,11 +203,11 @@ class DataAnalyzerTool(BaseTool):
                         for val, count in vc.items():
                             doc.add_paragraph(f'  {val}: {count}', style='List Bullet')
 
-                    viz_dir = settings.VISUALIZATION_OUTPUT_DIR
-                    heatmap_path = os.path.join(viz_dir, "correlation_heatmap.png")
-                    if os.path.exists(heatmap_path):
+                    # 只引用本会话 visualize 产出的图表，避免把别人的图贴进自己的报告
+                    heatmap = session.chart_of("heatmap")
+                    if heatmap and os.path.exists(heatmap.file_path):
                         doc.add_heading('五、可视化图表', level=1)
-                        doc.add_picture(heatmap_path, width=6*1024*1024/1024)
+                        doc.add_picture(heatmap.file_path, width=6*1024*1024/1024)
 
                     output_dir = settings.DOCUMENT_OUTPUT_DIR
                     os.makedirs(output_dir, exist_ok=True)
@@ -236,7 +228,8 @@ class DataAnalyzerTool(BaseTool):
             logger.error(f"生成报告失败: {e}")
             raise ToolSystemError(f"生成报告失败: {e}") from e
     
-    def _read_data(self, file_path: Optional[str], sheet_name: Optional[str]) -> str:
+    def _read_data(self, session: AnalysisSession, file_path: Optional[str],
+                   sheet_name: Optional[str]) -> str:
         """读取数据文件"""
         if not file_path:
             file_path = settings.DEFAULT_DATA_PATH
@@ -258,57 +251,55 @@ class DataAnalyzerTool(BaseTool):
                 data = pd.read_excel(file_path, sheet_name=sheet_name)
                 # 如果返回的是字典（多个工作表），选择第一个工作表
                 if isinstance(data, dict) and data:
-                    self._data = list(data.values())[0]
+                    frame = list(data.values())[0]
                 else:
-                    self._data = data
+                    frame = data
             elif ext == '.csv':
-                self._data = pd.read_csv(file_path)
+                frame = pd.read_csv(file_path)
             else:
                 raise ToolUnsupportedFormatError(
                     f"不支持的文件格式: {ext}，请使用 Excel 或 CSV 文件"
                 )
             
-            # 确保_data是DataFrame对象
-            if not isinstance(self._data, pd.DataFrame):
+            if not isinstance(frame, pd.DataFrame):
                 raise ToolSystemError("读取数据失败: 数据格式不正确，预期DataFrame对象")
             
-            self._current_file = file_path
-            rows, cols = self._data.shape
-            return f"成功读取数据文件: {file_path}\n数据规模: {rows} 行, {cols} 列\n列名: {', '.join(self._data.columns.astype(str))}"
+            # 数据与来源文件一并写入，两者不会出现指向不同文件的中间状态
+            session.load(frame, file_path)
+            rows, cols = frame.shape
+            return f"成功读取数据文件: {file_path}\n数据规模: {rows} 行, {cols} 列\n列名: {', '.join(frame.columns.astype(str))}"
         except ToolError:
             raise
         except Exception as e:
             logger.error(f"读取数据失败: {e}")
             raise ToolSystemError(f"读取数据失败: {e}") from e
     
-    def _clean_data(self) -> str:
+    def _clean_data(self, session: AnalysisSession) -> str:
         """清洗数据"""
-        if self._data is None:
+        if session.frame is None:
             raise ToolPreconditionError("请先使用 read_data 读取数据文件")
         
         try:
-            original_rows = len(self._data)
+            original_rows = len(session.frame)
             
-            # 删除重复行
-            self._data = self._data.drop_duplicates()
-            
-            # 删除全为空的行
-            self._data = self._data.dropna(how='all')
+            # 删除重复行和全为空的行
+            cleaned = session.frame.drop_duplicates().dropna(how='all')
             
             # 对于数值列，用中位数填充缺失值
-            numeric_cols = self._data.select_dtypes(include=['number']).columns
+            numeric_cols = cleaned.select_dtypes(include=['number']).columns
             for col in numeric_cols:
                 # 跳过空列或全为 NaN 的列
-                if self._data[col].notna().any():
-                    median_val = self._data[col].median()
-                    self._data[col] = self._data[col].fillna(median_val)
+                if cleaned[col].notna().any():
+                    median_val = cleaned[col].median()
+                    cleaned[col] = cleaned[col].fillna(median_val)
             
             # 对于文本列，用"未知"填充
-            text_cols = self._data.select_dtypes(include=['object']).columns
+            text_cols = cleaned.select_dtypes(include=['object']).columns
             for col in text_cols:
-                self._data[col] = self._data[col].fillna("未知")
+                cleaned[col] = cleaned[col].fillna("未知")
             
-            new_rows = len(self._data)
+            session.replace_frame(cleaned)
+            new_rows = len(cleaned)
             removed = original_rows - new_rows
             return f"数据清洗完成。原始行数: {original_rows}，清洗后行数: {new_rows}，移除 {removed} 行无效数据。"
         except ToolError:
@@ -317,13 +308,13 @@ class DataAnalyzerTool(BaseTool):
             logger.error(f"数据清洗失败: {e}")
             raise ToolSystemError(f"数据清洗失败: {e}") from e
     
-    def _analyze(self) -> str:
+    def _analyze(self, session: AnalysisSession) -> str:
         """统计分析"""
-        if self._data is None:
+        if session.frame is None:
             raise ToolPreconditionError("请先使用 read_data 读取数据文件")
         
         try:
-            df = self._data
+            df = session.frame
             result_parts = []
             
             # 基本统计信息
@@ -360,25 +351,26 @@ class DataAnalyzerTool(BaseTool):
             logger.error(f"数据分析失败: {e}")
             raise ToolSystemError(f"数据分析失败: {e}") from e
     
-    def _visualize(self) -> str:
+    def _visualize(self, session: AnalysisSession) -> str:
         """生成可视化图表"""
-        if self._data is None:
+        if session.frame is None:
             raise ToolPreconditionError("请先使用 read_data 读取数据文件")
         
         try:
-            df = self._data
+            df = session.frame
             numeric_cols = df.select_dtypes(include=['number']).columns
             
             if len(numeric_cols) == 0:
                 return "数据中没有数值列，无法生成可视化图表"
             
-            output_dir = settings.VISUALIZATION_OUTPUT_DIR
+            # 图表写入会话专属目录：固定文件名放在公共目录会被其他会话覆盖
+            output_dir = session.scope.artifact_dir(settings.VISUALIZATION_OUTPUT_DIR)
             os.makedirs(output_dir, exist_ok=True)
             
-            generated_files = []
+            charts: List[ChartRecord] = []
             
             # 为每个数值列生成直方图
-            for col in numeric_cols[:3]:  # 限制最多3个图表
+            for index, col in enumerate(numeric_cols[:3], 1):  # 限制最多3个图表
                 plt.figure(figsize=(10, 6))
                 plt.hist(df[col].dropna(), bins=20, edgecolor='black', alpha=0.7)
                 plt.title(f'{col} 分布直方图')
@@ -386,11 +378,12 @@ class DataAnalyzerTool(BaseTool):
                 plt.ylabel('频数')
                 plt.grid(True, alpha=0.3)
                 
-                file_name = f"{col}_histogram.png"
+                # 列名可能带路径分隔符等字符，落盘前先收敛
+                file_name = f"{index}_{path_segment(str(col))}_histogram.png"
                 file_path = os.path.join(output_dir, file_name)
                 plt.savefig(file_path, dpi=150, bbox_inches='tight')
                 plt.close()
-                generated_files.append(file_path)
+                charts.append(ChartRecord(chart_type="histogram", file_path=file_path, column=str(col)))
             
             # 如果有多个数值列，生成相关性热力图
             if len(numeric_cols) > 1:
@@ -405,9 +398,12 @@ class DataAnalyzerTool(BaseTool):
                 file_path = os.path.join(output_dir, "correlation_heatmap.png")
                 plt.savefig(file_path, dpi=150, bbox_inches='tight')
                 plt.close()
-                generated_files.append(file_path)
+                charts.append(ChartRecord(chart_type="heatmap", file_path=file_path))
             
-            return f"可视化图表生成成功，共生成 {len(generated_files)} 个图表:\n" + "\n".join(generated_files)
+            session.record_charts(charts)
+            return f"可视化图表生成成功，共生成 {len(charts)} 个图表:\n" + "\n".join(
+                chart.file_path for chart in charts
+            )
         except ToolError:
             raise
         except Exception as e:

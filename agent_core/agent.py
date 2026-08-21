@@ -13,6 +13,7 @@ from langchain.prompts import PromptTemplate
 from langchain.memory import ConversationBufferWindowMemory
 
 from config.settings import settings
+from tools.execution_scope import bind_execution_context
 from tools.results import ToolResult
 from .context import BudgetExceededError, BudgetTracker, ExecutionContext
 from .memory_manager import MemoryManager
@@ -173,8 +174,10 @@ Thought: {agent_scratchpad}"""
                 break
 
             # 结构化执行：失败不再依赖字符串判断，直接读取 success 与错误码
-            result = tool.execute_structured(**params) if hasattr(tool, "execute_structured") \
-                else ToolResult.ok(data=tool.invoke(params), tool_name=tool_name)
+            # 绑定步骤上下文，工具据此确定租户与会话，不依赖 LLM 生成的参数
+            with bind_execution_context(step_context):
+                result = tool.execute_structured(**params) if hasattr(tool, "execute_structured") \
+                    else ToolResult.ok(data=tool.invoke(params), tool_name=tool_name)
             observation = result.render()
             step_record = {
                 "tool": tool_name,
@@ -283,12 +286,15 @@ Thought: {agent_scratchpad}"""
             }
         if use_planner is None:
             use_planner = self.enable_planner and self._is_complex_task(user_input)
-        if use_planner:
-            logger.info("使用任务规划器处理请求", extra=context.audit_fields())
-            return self._execute_planned_task(user_input, context, budget)
-        else:
-            logger.info("使用ReAct Agent处理请求", extra=context.audit_fields())
-            return self._execute_single_step(user_input, context, budget)
+
+        # 上下文绑定在两条路径之外：ReAct 由 LangChain 直接调用工具，拿不到显式参数
+        with bind_execution_context(context):
+            if use_planner:
+                logger.info("使用任务规划器处理请求", extra=context.audit_fields())
+                return self._execute_planned_task(user_input, context, budget)
+            else:
+                logger.info("使用ReAct Agent处理请求", extra=context.audit_fields())
+                return self._execute_single_step(user_input, context, budget)
 
     def clear_session(self, session_id: str):
         self.memory_manager.clear_session(session_id)

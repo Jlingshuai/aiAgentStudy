@@ -12,8 +12,9 @@ from typing import List, Dict, Any
 import uuid
 import json
 
-from agent_core import OfficeAgent
+from agent_core import ExecutionContext, OfficeAgent
 from tools import (
+    bind_execution_context,
     DataAnalyzerTool,
     DocumentGeneratorTool,
     APITool,
@@ -236,7 +237,13 @@ elif mode == "🔧 工具测试":
                 
                 if st.button("🚀 执行", type="primary"):
                     with st.spinner("正在处理..."):
-                        result = tool._run(action=action, file_path=file_path, auto_generate_doc=auto_generate_doc)
+                        # 直接调用工具时同样要由界面层提供可信上下文，数据才会落在本会话
+                        context = ExecutionContext.create(
+                            session_id=st.session_state.session_id,
+                            user_id=st.session_state.user_id
+                        )
+                        with bind_execution_context(context):
+                            result = tool._run(action=action, file_path=file_path, auto_generate_doc=auto_generate_doc)
                     with st.container(border=True):
                         st.markdown("#### 📋 执行结果")
                         st.text_area("结果内容", result, height=300)

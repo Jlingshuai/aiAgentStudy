@@ -3,6 +3,7 @@
 """
 from .base import BaseTool
 from .results import ToolError, ToolErrorCode, ToolResult
+from .execution_scope import bind_execution_context, current_execution_context
 from .data_analyzer import DataAnalyzerTool
 from .document_generator import DocumentGeneratorTool
 from .api_tool import APITool
@@ -13,6 +14,8 @@ __all__ = [
     "ToolResult",
     "ToolError",
     "ToolErrorCode",
+    "bind_execution_context",
+    "current_execution_context",
     "DataAnalyzerTool",
     "DocumentGeneratorTool",
     "APITool",
