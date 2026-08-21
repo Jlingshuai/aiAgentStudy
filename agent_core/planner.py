@@ -120,7 +120,7 @@ class TaskPlanner:
             elif "加班" in user_input: approval_type = "overtime"
             return [{"tool": "api_tool", "params": {
                 "action": "process_approval", "system": system,
-                "approval_type": approval_type, "use_mock": True
+                "approval_type": approval_type
             }}]
         elif "oa" in user_input_lower or "crm" in user_input_lower:
             system = "OA" if "oa" in user_input_lower else "CRM"
@@ -129,7 +129,7 @@ class TaskPlanner:
             elif "审批" in user_input or "申请" in user_input:
                 return [{"tool": "api_tool", "params": {
                     "action": "process_approval", "system": system,
-                    "approval_type": "leave", "use_mock": True
+                    "approval_type": "leave"
                 }}]
         elif "知识" in user_input or "制度" in user_input or "政策" in user_input or "产品" in user_input:
             return [{"tool": "knowledge_qa", "params": {"question": user_input}}]

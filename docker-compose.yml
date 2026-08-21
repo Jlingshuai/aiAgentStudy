@@ -31,6 +31,9 @@ services:
       - MYSQL_HOST=mysql
       - MYSQL_PASSWORD=password
       - DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY}
+      # 生产部署必须为 ENVIRONMENT=production 与 API_TOOL_MODE=real，否则启动即失败
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - API_TOOL_MODE=${API_TOOL_MODE:-mock}
     volumes:
       - ./data:/app/data
 

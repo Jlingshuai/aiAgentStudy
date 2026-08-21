@@ -13,6 +13,7 @@ import uuid
 import json
 
 from agent_core import ExecutionContext, OfficeAgent
+from config.settings import settings
 from tools import (
     bind_execution_context,
     DataAnalyzerTool,
@@ -284,7 +285,8 @@ elif mode == "🔧 工具测试":
                         ("采购", "purchase"), ("出差", "travel"), ("加班", "overtime")
                     ], format_func=lambda x: x[0])
                     approval_type = approval_type[1] if isinstance(approval_type, tuple) else approval_type
-                    use_mock = st.checkbox("🧪 使用模拟模式", value=True)
+                    # 模式由服务端配置决定，界面只展示当前生效的模式
+                    st.caption(f"🧪 当前执行模式: {settings.API_TOOL_MODE}（由 API_TOOL_MODE 配置决定）")
                 
                 elif action == "query_approval_status":
                     approval_id = st.text_input("审批单号", "AP20260510001")
@@ -296,7 +298,7 @@ elif mode == "🔧 工具测试":
                 if st.button(btn_label, type="primary"):
                     with st.spinner("正在调用API..."):
                         if action == "process_approval":
-                            result = tool._run(action=action, system=system, approval_type=approval_type, use_mock=use_mock)
+                            result = tool._run(action=action, system=system, approval_type=approval_type)
                         elif action == "query_approval_status":
                             result = tool._run(action=action, system=system, approval_id=approval_id)
                         elif action == "get_user_info":

@@ -2,6 +2,7 @@
 配置管理模块
 使用 Pydantic Settings 管理所有配置项，支持从环境变量读取
 """
+from pydantic import model_validator
 from pydantic_settings import BaseSettings
 from typing import Optional
 import os
@@ -13,6 +14,7 @@ class Settings(BaseSettings):
     # ========== 应用基础配置 ==========
     APP_NAME: str = "Enterprise Intelligent Office Assistant"
     APP_VERSION: str = "2.0.0"
+    ENVIRONMENT: str = "development"  # development / staging / production
     DEBUG: bool = True
     
     # ========== LLM 配置 ==========
@@ -48,7 +50,9 @@ class Settings(BaseSettings):
     # 文档生成工具
     DOCUMENT_OUTPUT_DIR: str = "data/documents"
     
-    # API 工具 (模拟企业内部系统)
+    # API 工具（企业内部系统）
+    # 执行模式：mock 仅供开发与自动化测试；生产必须为 real，真实调用失败如实上报
+    API_TOOL_MODE: str = "mock"
     OA_API_BASE_URL: str = "http://localhost:8000/api/oa"
     CRM_API_BASE_URL: str = "http://localhost:8000/api/crm"
     
@@ -68,6 +72,23 @@ class Settings(BaseSettings):
     MAX_TOOL_CALLS: int = 12  # 单次执行允许的工具调用次数
     MAX_TOKENS_PER_EXECUTION: int = 32000  # 单次执行允许消耗的 Token
     
+    @property
+    def is_production(self) -> bool:
+        return self.ENVIRONMENT.strip().lower() in {"production", "prod"}
+
+    @model_validator(mode="after")
+    def _check_production_baseline(self) -> "Settings":
+        """生产环境启动即拒绝 Mock
+
+        真实系统故障时返回“审批成功”，而 OA 里没有任何单据，这种假成功比直接
+        失败更难发现，因此宁可让 Pod 起不来。
+        """
+        if self.is_production and self.API_TOOL_MODE.strip().lower() != "real":
+            raise ValueError(
+                f"生产环境必须设置 API_TOOL_MODE=real，当前为 {self.API_TOOL_MODE}"
+            )
+        return self
+
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
