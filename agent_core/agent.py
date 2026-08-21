@@ -4,7 +4,6 @@
 支持复杂任务的自动规划与多步骤执行
 """
 import os
-import uuid
 from typing import Optional, List, Dict, Any
 import logging
 
@@ -14,6 +13,7 @@ from langchain.prompts import PromptTemplate
 from langchain.memory import ConversationBufferWindowMemory
 
 from config.settings import settings
+from .context import BudgetExceededError, BudgetTracker, ExecutionContext
 from .memory_manager import MemoryManager
 from .tool_registry import ToolRegistry
 from .reflection import Reflection
@@ -138,13 +138,13 @@ Thought: {agent_scratchpad}"""
         complex_keywords = ["分析", "报告", "生成", "图表", "可视化", "工作总结", "会议纪要", "审批"]
         return any(kw in user_input for kw in complex_keywords)
 
-    def _execute_planned_task(self, user_input: str, session_id: str,
-                               user_id: Optional[str] = None) -> Dict[str, Any]:
+    def _execute_planned_task(self, user_input: str, context: ExecutionContext,
+                              budget: BudgetTracker) -> Dict[str, Any]:
         """多步骤任务执行（使用规划器）"""
         available_tools = self.tool_registry.get_tool_names()
         task_steps = self.task_planner.plan(user_input, available_tools)
         if not task_steps:
-            return self._execute_single_step(user_input, session_id, user_id)
+            return self._execute_single_step(user_input, context, budget)
 
         logger.info(f"任务规划成功，共 {len(task_steps)} 个步骤")
         all_steps = []
@@ -153,7 +153,8 @@ Thought: {agent_scratchpad}"""
         for i, step in enumerate(task_steps):
             tool_name = step.get("tool")
             params = step.get("params", {})
-            logger.info(f"执行步骤 {i+1}/{len(task_steps)}: {tool_name}")
+            step_context = context.for_step(f"step-{i+1}")
+            logger.info(f"执行步骤 {i+1}/{len(task_steps)}: {tool_name}", extra=step_context.audit_fields())
 
             tool = self.tool_registry.get_tool(tool_name)
             if not tool:
@@ -161,6 +162,14 @@ Thought: {agent_scratchpad}"""
                 all_steps.append({"step": i+1, "tool": tool_name, "error": error_msg})
                 final_output += f"\n[步骤{i+1} 失败] {error_msg}"
                 continue
+
+            try:
+                budget.consume_tool_call()
+            except BudgetExceededError as e:
+                logger.warning(f"步骤 {i+1} 因预算中止: {e}")
+                all_steps.append({"step": i+1, "tool": tool_name, "error": str(e)})
+                final_output += f"\n[步骤{i+1} 中止] {e}"
+                break
 
             try:
                 # 修复：使用标准调用 tool.invoke(params)
@@ -172,8 +181,8 @@ Thought: {agent_scratchpad}"""
                 })
                 final_output += f"\n[步骤{i+1} 完成] {tool_name}: {observation[:200]}"
                 self.memory_manager.mysql.log_tool_call(
-                    session_id=session_id,
-                    user_id=user_id or "anonymous",
+                    session_id=step_context.session_id,
+                    user_id=step_context.user_id,
                     tool_name=tool_name,
                     params=params,
                     result=str(observation)[:1000]
@@ -187,67 +196,93 @@ Thought: {agent_scratchpad}"""
         return {
             "output": final_output.strip() or "任务执行完成",
             "intermediate_steps": all_steps,
-            "session_id": session_id,
+            "session_id": context.session_id,
+            "execution_id": context.execution_id,
+            "budget": budget.snapshot(),
             "planned": True,
             "steps_count": len(task_steps)
         }
 
-    def _execute_single_step(self, user_input: str, session_id: str,
-                             user_id: Optional[str] = None) -> Dict[str, Any]:
+    def _execute_single_step(self, user_input: str, context: ExecutionContext,
+                             budget: BudgetTracker) -> Dict[str, Any]:
         """单步任务（ReAct Agent）"""
         try:
-            executor = self._create_agent_executor(session_id)
+            executor = self._create_agent_executor(context.session_id)
             user_context = ""
-            if user_id:
-                prefs = self.memory_manager.get_all_preferences(user_id)
-                if prefs:
-                    user_context = f"\n用户偏好信息：{prefs}"
+            prefs = self.memory_manager.get_all_preferences(context.user_id)
+            if prefs:
+                user_context = f"\n用户偏好信息：{prefs}"
 
             result = executor.invoke({"input": user_input + user_context})
             steps = result.get("intermediate_steps", [])
-            for step in steps:
+            for index, step in enumerate(steps):
                 if len(step) >= 2:
                     action, observation = step[0], step[1]
+                    step_context = context.for_step(f"react-{index+1}")
                     self.memory_manager.mysql.log_tool_call(
-                        session_id=session_id,
-                        user_id=user_id or "anonymous",
+                        session_id=step_context.session_id,
+                        user_id=step_context.user_id,
                         tool_name=action.tool,
                         params=action.tool_input,
                         result=str(observation)[:1000]
                     )
+            budget.consume_tool_call(len(steps))
             return {
                 "output": result.get("output", "执行完成"),
                 "intermediate_steps": steps,
-                "session_id": session_id,
+                "session_id": context.session_id,
+                "execution_id": context.execution_id,
+                "budget": budget.snapshot(),
                 "planned": False
+            }
+        except BudgetExceededError as e:
+            logger.warning(f"ReAct 执行超出预算: {e}")
+            return {
+                "output": f"执行中止: {e}",
+                "intermediate_steps": [],
+                "session_id": context.session_id,
+                "execution_id": context.execution_id,
+                "budget": budget.snapshot(),
+                "error": str(e)
             }
         except Exception as e:
             logger.error(f"单步执行失败: {e}", exc_info=True)
             return {
                 "output": f"执行失败: {str(e)}",
                 "intermediate_steps": [],
-                "session_id": session_id,
+                "session_id": context.session_id,
+                "execution_id": context.execution_id,
+                "budget": budget.snapshot(),
                 "error": str(e)
             }
 
     def run(self, user_input: str, session_id: Optional[str] = None,
-            user_id: Optional[str] = None, use_planner: bool = None) -> Dict[str, Any]:
-        if session_id is None:
-            session_id = str(uuid.uuid4())
+            user_id: Optional[str] = None, use_planner: bool = None,
+            context: Optional[ExecutionContext] = None) -> Dict[str, Any]:
+        """执行一次请求
+
+        context 由调用方的鉴权层构造；仅传 session_id/user_id 时按默认权限与预算兜底，
+        身份与权限字段始终不接受 LLM 输出或工具参数写入。
+        """
+        if context is None:
+            context = ExecutionContext.create(session_id=session_id, user_id=user_id)
+        budget = BudgetTracker(context)
+
         if not self.llm:
             return {
                 "output": "LLM未初始化，请配置API Key后重试。",
                 "intermediate_steps": [],
-                "session_id": session_id
+                "session_id": context.session_id,
+                "execution_id": context.execution_id
             }
         if use_planner is None:
             use_planner = self.enable_planner and self._is_complex_task(user_input)
         if use_planner:
-            logger.info("使用任务规划器处理请求")
-            return self._execute_planned_task(user_input, session_id, user_id)
+            logger.info("使用任务规划器处理请求", extra=context.audit_fields())
+            return self._execute_planned_task(user_input, context, budget)
         else:
-            logger.info("使用ReAct Agent处理请求")
-            return self._execute_single_step(user_input, session_id, user_id)
+            logger.info("使用ReAct Agent处理请求", extra=context.audit_fields())
+            return self._execute_single_step(user_input, context, budget)
 
     def clear_session(self, session_id: str):
         self.memory_manager.clear_session(session_id)

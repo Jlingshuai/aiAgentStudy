@@ -62,6 +62,12 @@ class Settings(BaseSettings):
     # ========== 反思模块配置 ==========
     MAX_RETRY_COUNT: int = 3  # 最大重试次数
     
+    # ========== 执行预算配置 ==========
+    # 单次 Agent 执行的资源上限，0 表示不限制
+    MAX_EXECUTION_SECONDS: int = 180  # 单次执行墙钟时间上限
+    MAX_TOOL_CALLS: int = 12  # 单次执行允许的工具调用次数
+    MAX_TOKENS_PER_EXECUTION: int = 32000  # 单次执行允许消耗的 Token
+    
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
