@@ -16,6 +16,7 @@ import logging
 
 from config.settings import settings
 from .base import BaseTool
+from .results import ToolError, ToolSystemError, ToolUnknownActionError
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +139,9 @@ class DocumentGeneratorTool(BaseTool):
             data_summary = kwargs.get("data_summary")
             return self._generate_report(title, content, auto_generate, context, data_summary)
         else:
-            return f"未知文档类型: {doc_type}，支持: meeting_notes, work_summary, report"
+            raise ToolUnknownActionError(
+                f"未知文档类型: {doc_type}，支持: meeting_notes, work_summary, report"
+            )
 
     def _generate_meeting_notes(self, title: Optional[str], content: Optional[str],
                                 auto_generate: bool, context: Optional[str],
@@ -198,9 +201,11 @@ class DocumentGeneratorTool(BaseTool):
 
             file_path = self._save_document(doc, f"meeting_notes_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
             return f"会议纪要生成成功！文件保存至: {file_path}"
+        except ToolError:
+            raise
         except Exception as e:
             logger.error(f"生成会议纪要失败: {e}")
-            return f"生成会议纪要失败: {str(e)}"
+            raise ToolSystemError(f"生成会议纪要失败: {e}") from e
 
     def _generate_work_summary(self, title: Optional[str], auto_generate: bool,
                                context: Optional[str],
@@ -253,9 +258,11 @@ class DocumentGeneratorTool(BaseTool):
 
             file_path = self._save_document(doc, f"work_summary_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
             return f"工作总结生成成功！文件保存至: {file_path}"
+        except ToolError:
+            raise
         except Exception as e:
             logger.error(f"生成工作总结失败: {e}")
-            return f"生成工作总结失败: {str(e)}"
+            raise ToolSystemError(f"生成工作总结失败: {e}") from e
 
     def _generate_report(self, title: Optional[str], content: Optional[str],
                         auto_generate: bool, context: Optional[str],
@@ -311,9 +318,11 @@ class DocumentGeneratorTool(BaseTool):
 
             file_path = self._save_document(doc, f"report_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
             return f"分析报告生成成功！文件保存至: {file_path}"
+        except ToolError:
+            raise
         except Exception as e:
             logger.error(f"生成报告失败: {e}")
-            return f"生成报告失败: {str(e)}"
+            raise ToolSystemError(f"生成报告失败: {e}") from e
 
     def _save_document(self, doc: Document, base_name: str) -> str:
         """保存文档到指定目录"""

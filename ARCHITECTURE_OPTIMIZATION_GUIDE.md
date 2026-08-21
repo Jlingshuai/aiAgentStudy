@@ -131,7 +131,7 @@ LLM 不应直接决定：
 ### P0：上线前必须解决
 
 - [x] 建立可信 `ExecutionContext`，统一注入 tenant、user、session、权限、预算；
-- [ ] 工具错误改为结构化结果，不能返回普通错误字符串伪装成功；
+- [x] 工具错误改为结构化结果，不能返回普通错误字符串伪装成功；
 - [ ] 修复 DataAnalyzer 共享 `_session_id` 导致的数据串用风险；
 - [ ] 生产环境禁止 Real API 失败后自动执行 Mock；
 - [ ] Planner 与 ReAct 使用统一的记忆、审计和错误处理出口；

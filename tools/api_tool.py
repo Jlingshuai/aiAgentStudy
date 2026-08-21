@@ -12,6 +12,12 @@ from datetime import datetime
 
 from config.settings import settings
 from .base import BaseTool
+from .results import (
+    ToolResourceNotFoundError,
+    ToolTransientError,
+    ToolUnknownActionError,
+    ToolValidationError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +101,7 @@ class APITool(BaseTool):
         """执行API调用"""
         system = system.upper()
         if system not in ["OA", "CRM"]:
-            return json.dumps({"error": f"不支持的系统: {system}，请使用 OA 或 CRM"}, ensure_ascii=False, indent=2)
+            raise ToolValidationError(f"不支持的系统: {system}，请使用 OA 或 CRM")
 
         if use_mock or not self._is_api_available(system):
             return self._mock_execute(action, system, approval_type, user_id, params)
@@ -131,7 +137,9 @@ class APITool(BaseTool):
             approval_id = params.get("approval_id") if params else None
             return self._mock_query_approval_status(approval_id)
         else:
-            return json.dumps({"error": f"未知操作: {action}，支持: process_approval, get_system_status, get_user_info, query_approval_status"}, ensure_ascii=False, indent=2)
+            raise ToolUnknownActionError(
+                f"未知操作: {action}，支持: process_approval, get_system_status, get_user_info, query_approval_status"
+            )
 
     def _mock_process_approval(self, system: str, approval_type: str, params: Optional[Dict]) -> str:
         """模拟发起审批流程"""
@@ -190,19 +198,19 @@ class APITool(BaseTool):
     def _mock_get_user_info(self, system: str, user_id: Optional[str]) -> str:
         """模拟获取用户信息"""
         if not user_id:
-            return json.dumps({"error": "请提供 user_id 参数"}, ensure_ascii=False, indent=2)
+            raise ToolValidationError("请提供 user_id 参数")
 
         user_info = self._mock_users.get(system, {}).get(user_id)
         if user_info:
             result = {"user_id": user_id, "system": system, **user_info, "mode": "mock"}
             return json.dumps(result, ensure_ascii=False, indent=2)
         else:
-            return json.dumps({"error": f"未找到用户 {user_id} 在 {system} 系统中的信息"}, ensure_ascii=False, indent=2)
+            raise ToolResourceNotFoundError(f"未找到用户 {user_id} 在 {system} 系统中的信息")
 
     def _mock_query_approval_status(self, approval_id: Optional[str]) -> str:
         """模拟查询审批状态"""
         if not approval_id:
-            return json.dumps({"error": "请提供 approval_id 参数"}, ensure_ascii=False, indent=2)
+            raise ToolValidationError("请提供 approval_id 参数")
 
         approval = self._mock_approvals.get(approval_id)
         if approval:
@@ -210,7 +218,7 @@ class APITool(BaseTool):
             result["mode"] = "mock"
             return json.dumps(result, ensure_ascii=False, indent=2)
         else:
-            return json.dumps({"error": f"未找到审批记录 {approval_id}"}, ensure_ascii=False, indent=2)
+            raise ToolResourceNotFoundError(f"未找到审批记录 {approval_id}")
 
     def _real_execute(self, action: str, system: str, approval_type: str,
                      user_id: Optional[str], params: Optional[Dict]) -> str:
@@ -241,7 +249,7 @@ class APITool(BaseTool):
 
             elif action == "get_user_info":
                 if not user_id:
-                    return json.dumps({"error": "请提供 user_id"}, ensure_ascii=False, indent=2)
+                    raise ToolValidationError("请提供 user_id")
                 response = self._session.get(endpoints["get_user_info"], timeout=5)
                 response.raise_for_status()
                 return json.dumps(response.json(), ensure_ascii=False, indent=2)
@@ -249,22 +257,21 @@ class APITool(BaseTool):
             elif action == "query_approval_status":
                 approval_id = params.get("approval_id") if params else None
                 if not approval_id:
-                    return json.dumps({"error": "请提供 approval_id"}, ensure_ascii=False, indent=2)
+                    raise ToolValidationError("请提供 approval_id")
                 response = self._session.get(f"{base_url}/approvals/{approval_id}", timeout=5)
                 response.raise_for_status()
                 return json.dumps(response.json(), ensure_ascii=False, indent=2)
 
             else:
-                return json.dumps({"error": f"未知操作: {action}"}, ensure_ascii=False, indent=2)
+                raise ToolUnknownActionError(f"未知操作: {action}")
 
         except requests.exceptions.RequestException as e:
             logger.error(f"API调用失败: {e}")
-            fallback_result = {
-                "error": f"API调用失败: {str(e)}",
-                "fallback": "已自动降级为模拟模式",
-                "suggestion": f"请检查{system}系统服务是否启动，或使用 use_mock=true 使用模拟数据"
-            }
-            return json.dumps(fallback_result, ensure_ascii=False, indent=2)
+            # 真实调用失败必须如实上报，不能返回“已降级为模拟模式”这类看似成功的结果
+            raise ToolTransientError(
+                f"{system} 系统调用失败: {e}；请求未生效，请稍后重试或联系系统管理员",
+                data={"system": system, "action": action},
+            ) from e
 
     def list_approval_types(self, system: str) -> List[str]:
         """获取支持的审批类型"""

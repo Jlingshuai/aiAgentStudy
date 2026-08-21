@@ -8,6 +8,7 @@ import logging
 
 from config.settings import settings
 from .base import BaseTool
+from .results import ToolError, ToolSystemError
 from knowledge import KnowledgeRetriever
 from knowledge.embeddings import get_embeddings
 # 推荐使用 langchain_huggingface，但为避免额外依赖，先继续用社区版，仅修复 deprecation 警告
@@ -117,6 +118,8 @@ class KnowledgeQATool(BaseTool):
             
             return answer
             
+        except ToolError:
+            raise
         except Exception as e:
             logger.error(f"知识问答执行失败: {e}")
-            return f"问答处理出错: {str(e)}"
+            raise ToolSystemError(f"知识问答执行失败: {e}") from e

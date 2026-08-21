@@ -13,6 +13,14 @@ import logging
 
 from config.settings import settings
 from .base import BaseTool
+from .results import (
+    ToolError,
+    ToolPreconditionError,
+    ToolResourceNotFoundError,
+    ToolSystemError,
+    ToolUnknownActionError,
+    ToolUnsupportedFormatError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +113,9 @@ class DataAnalyzerTool(BaseTool):
         elif action == "generate_report":
             return self._generate_full_report(auto_generate_doc)
         else:
-            return f"未知操作: {action}，支持的操作: read_data, clean_data, analyze, visualize, generate_report"
+            raise ToolUnknownActionError(
+                f"未知操作: {action}，支持的操作: read_data, clean_data, analyze, visualize, generate_report"
+            )
 
     def _get_analysis_summary(self) -> str:
         """获取分析结果的摘要，用于填充报告"""
@@ -133,7 +143,7 @@ class DataAnalyzerTool(BaseTool):
     def _generate_full_report(self, auto_generate_doc: bool = False) -> str:
         """生成完整分析报告"""
         if self._data is None:
-            return "请先使用 read_data 读取数据文件"
+            raise ToolPreconditionError("请先使用 read_data 读取数据文件")
 
         try:
             results = []
@@ -220,9 +230,11 @@ class DataAnalyzerTool(BaseTool):
 
             return report_text
 
+        except ToolError:
+            raise
         except Exception as e:
             logger.error(f"生成报告失败: {e}")
-            return f"生成报告失败: {str(e)}"
+            raise ToolSystemError(f"生成报告失败: {e}") from e
     
     def _read_data(self, file_path: Optional[str], sheet_name: Optional[str]) -> str:
         """读取数据文件"""
@@ -238,7 +250,7 @@ class DataAnalyzerTool(BaseTool):
             if os.path.exists(upload_path):
                 file_path = upload_path
             else:
-                return f"文件不存在: {original_path}"
+                raise ToolResourceNotFoundError(f"文件不存在: {original_path}")
         
         try:
             ext = os.path.splitext(file_path)[1].lower()
@@ -252,23 +264,27 @@ class DataAnalyzerTool(BaseTool):
             elif ext == '.csv':
                 self._data = pd.read_csv(file_path)
             else:
-                return f"不支持的文件格式: {ext}，请使用 Excel 或 CSV 文件"
+                raise ToolUnsupportedFormatError(
+                    f"不支持的文件格式: {ext}，请使用 Excel 或 CSV 文件"
+                )
             
             # 确保_data是DataFrame对象
             if not isinstance(self._data, pd.DataFrame):
-                return f"读取数据失败: 数据格式不正确，预期DataFrame对象"
+                raise ToolSystemError("读取数据失败: 数据格式不正确，预期DataFrame对象")
             
             self._current_file = file_path
             rows, cols = self._data.shape
             return f"成功读取数据文件: {file_path}\n数据规模: {rows} 行, {cols} 列\n列名: {', '.join(self._data.columns.astype(str))}"
+        except ToolError:
+            raise
         except Exception as e:
             logger.error(f"读取数据失败: {e}")
-            return f"读取数据失败: {str(e)}"
+            raise ToolSystemError(f"读取数据失败: {e}") from e
     
     def _clean_data(self) -> str:
         """清洗数据"""
         if self._data is None:
-            return "请先使用 read_data 读取数据文件"
+            raise ToolPreconditionError("请先使用 read_data 读取数据文件")
         
         try:
             original_rows = len(self._data)
@@ -295,14 +311,16 @@ class DataAnalyzerTool(BaseTool):
             new_rows = len(self._data)
             removed = original_rows - new_rows
             return f"数据清洗完成。原始行数: {original_rows}，清洗后行数: {new_rows}，移除 {removed} 行无效数据。"
+        except ToolError:
+            raise
         except Exception as e:
             logger.error(f"数据清洗失败: {e}")
-            return f"数据清洗失败: {str(e)}"
+            raise ToolSystemError(f"数据清洗失败: {e}") from e
     
     def _analyze(self) -> str:
         """统计分析"""
         if self._data is None:
-            return "请先使用 read_data 读取数据文件"
+            raise ToolPreconditionError("请先使用 read_data 读取数据文件")
         
         try:
             df = self._data
@@ -336,14 +354,16 @@ class DataAnalyzerTool(BaseTool):
                     result_parts.append(f"{col}: 唯一值数量 {unique_count}")
             
             return "\n".join(result_parts)
+        except ToolError:
+            raise
         except Exception as e:
             logger.error(f"数据分析失败: {e}")
-            return f"数据分析失败: {str(e)}"
+            raise ToolSystemError(f"数据分析失败: {e}") from e
     
     def _visualize(self) -> str:
         """生成可视化图表"""
         if self._data is None:
-            return "请先使用 read_data 读取数据文件"
+            raise ToolPreconditionError("请先使用 read_data 读取数据文件")
         
         try:
             df = self._data
@@ -388,6 +408,8 @@ class DataAnalyzerTool(BaseTool):
                 generated_files.append(file_path)
             
             return f"可视化图表生成成功，共生成 {len(generated_files)} 个图表:\n" + "\n".join(generated_files)
+        except ToolError:
+            raise
         except Exception as e:
             logger.error(f"可视化生成失败: {e}")
-            return f"可视化生成失败: {str(e)}"
+            raise ToolSystemError(f"可视化生成失败: {e}") from e

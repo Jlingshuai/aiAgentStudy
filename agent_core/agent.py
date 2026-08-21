@@ -13,6 +13,7 @@ from langchain.prompts import PromptTemplate
 from langchain.memory import ConversationBufferWindowMemory
 
 from config.settings import settings
+from tools.results import ToolResult
 from .context import BudgetExceededError, BudgetTracker, ExecutionContext
 from .memory_manager import MemoryManager
 from .tool_registry import ToolRegistry
@@ -171,27 +172,32 @@ Thought: {agent_scratchpad}"""
                 final_output += f"\n[步骤{i+1} 中止] {e}"
                 break
 
-            try:
-                # 修复：使用标准调用 tool.invoke(params)
-                observation = tool.invoke(params)
-                all_steps.append({
-                    "tool": tool_name,
-                    "tool_input": params,
-                    "observation": observation
-                })
+            # 结构化执行：失败不再依赖字符串判断，直接读取 success 与错误码
+            result = tool.execute_structured(**params) if hasattr(tool, "execute_structured") \
+                else ToolResult.ok(data=tool.invoke(params), tool_name=tool_name)
+            observation = result.render()
+            step_record = {
+                "tool": tool_name,
+                "tool_input": params,
+                "observation": observation,
+                "success": result.success,
+                "code": result.code,
+            }
+            if result.success:
                 final_output += f"\n[步骤{i+1} 完成] {tool_name}: {observation[:200]}"
-                self.memory_manager.mysql.log_tool_call(
-                    session_id=step_context.session_id,
-                    user_id=step_context.user_id,
-                    tool_name=tool_name,
-                    params=params,
-                    result=str(observation)[:1000]
-                )
-            except Exception as e:
-                error_msg = f"执行出错: {str(e)}"
-                logger.error(f"步骤 {i+1} 执行失败: {e}")
-                all_steps.append({"step": i+1, "tool": tool_name, "error": error_msg})
-                final_output += f"\n[步骤{i+1} 出错] {error_msg}"
+            else:
+                step_record["error"] = result.message
+                final_output += f"\n[步骤{i+1} 失败 {result.code}] {result.message}"
+            all_steps.append(step_record)
+
+            self.memory_manager.mysql.log_tool_call(
+                session_id=step_context.session_id,
+                user_id=step_context.user_id,
+                tool_name=tool_name,
+                params=params,
+                result=str(observation)[:1000],
+                error=None if result.success else f"{result.code}: {result.message}"[:1000]
+            )
 
         return {
             "output": final_output.strip() or "任务执行完成",
